@@ -25,6 +25,11 @@ env:
   STAGE: https://storage.bunnycdn.com/statac-staging/v${{ inputs.version }}/${{ github.sha }}
 
 jobs:
+  # Everything cargo builds and runs, the dependencies' build scripts among
+  # it, runs as a user that holds no keys and can't change the toolchains, in
+  # a home emptied before and after, on a copy of the source. The packages
+  # come back as a tar, and this checkout, which the build can't reach, stages
+  # them.
   macos:
     name: ${{ matrix.target }}
     runs-on: macos-arm64
@@ -34,6 +39,9 @@ jobs:
       matrix:
         # The Intel tests run under Rosetta.
         target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    env:
+      # Toolchains the build's user may read but not change.
+      RUSTUP_HOME: /private/var/statac-rustup
     steps:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: |
@@ -42,22 +50,45 @@ jobs:
           rust=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml | sed -n 1p)
           target=${{ matrix.target }}
           rustup toolchain install "$rust" --profile minimal --target $target
-          cargo "+$rust" build --release --locked --target $target
-          # --release reuses the C libraries the build above compiled.
-          cargo "+$rust" test --release --locked --no-fail-fast --target $target
-          # What the binary asks of the system it runs on.
-          otool -L "target/$target/release/statac"
-          vtool -show-build "target/$target/release/statac"
-          sh tools/package.sh "$VERSION" $target packages
+          # The build runs the toolchain's own cargo: rustup is the runner's.
+          toolchain=$(rustc "+$rust" --print sysroot)
+          git archive --format=tar HEAD |
+            sudo -n /usr/local/libexec/statac-ci/run /bin/bash -euo pipefail -c '
+              PATH="$1/bin:/opt/homebrew/bin:$PATH"
+              # As rustup sets it for the programs of the toolchain, which find
+              # libLLVM.dylib there: rust-objcopy fails without it.
+              export DYLD_FALLBACK_LIBRARY_PATH="$1/lib:$HOME/lib:/usr/local/lib:/usr/lib"
+              target=$3
+              {
+                cargo build --release --locked --target $target
+                # --release reuses the C libraries the build above compiled.
+                cargo test --release --locked --no-fail-fast --target $target
+                # What the binary asks of the system it runs on.
+                otool -L "target/$target/release/statac"
+                vtool -show-build "target/$target/release/statac"
+                sh tools/package.sh "$2" $target packages
+              } >&2
+              tar -c -f - -C packages .' \
+              bash "$toolchain" "$VERSION" $target > ../packages.tar
+          # This job's package alone, as the build could name another's.
+          package=statac-$VERSION-$target.tar.gz
+          rm -rf packages && mkdir packages
+          tar -x -f ../packages.tar -C packages "./$package" "./$package.sha256"
       # The key only once the build, whose dependencies run code of their
       # own, is done.
       - env:
           STAGING_KEY: ${{ secrets.STATAC_STAGING_KEY }}
         run: sh tools/stage.sh packages/*
+      # run empties the home after the build too; this is for a build
+      # stopped part way.
+      - if: always()
+        run: sudo -n /usr/local/libexec/statac-ci/reset
 
-  # Linux on Arm runs natively in Apple's `container` on the Mac. The
-  # source is copied into each container's own disk first: built in a
-  # folder shared from macOS, the tests fail to compile.
+  # Linux on Arm runs natively in Apple's `container` on the Mac, each
+  # container a virtual machine of its own. The source goes in as a tar, onto
+  # the container's own disk, and the packages come out as one: no folder of
+  # the Mac's is shared with it. Built in a folder shared from macOS, the
+  # tests fail to compile.
   linux-arm64:
     name: aarch64-unknown-linux-${{ matrix.libc }}
     runs-on: macos-arm64
@@ -75,24 +106,29 @@ jobs:
           container system status > /dev/null 2>&1 || container system start
           rust=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml | sed -n 1p)
           uid=$(id -u)
-          rm -rf packages
+          git archive --format=tar -o ../source.tar HEAD
           if [ "${{ matrix.libc }}" = musl ]; then
             # Alpine 3.24.2, whose compiler links musl.
-            container run --rm --memory 8G --cpus 6 --volume "$PWD:/statac" \
+            container run --rm -i --memory 8G --cpus 6 \
               alpine@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6 \
-              sh -euc "cp -a /statac /build && chown -R $uid /build && cd /build &&
-                sh tools/build-static.sh '$VERSION' '$rust' aarch64-unknown-linux-musl $uid packages &&
-                cp -a packages /statac/"
+              sh -euc "mkdir /build && tar -x -f - -C /build && cat > /dev/null &&
+                chown -R $uid /build && cd /build &&
+                sh tools/build-static.sh '$VERSION' '$rust' aarch64-unknown-linux-musl $uid packages >&2 &&
+                tar -c -f - -C packages ." < ../source.tar > ../packages.tar
           else
             # Ubuntu 22.04, for the oldest glibc a release supports.
-            container run --rm --memory 8G --cpus 6 --volume "$PWD:/statac" \
+            container run --rm -i --memory 8G --cpus 6 \
               ubuntu@sha256:88881eb36da489f9ff8746ece8048ca16cc94f80e8cd3ae7e8335d8822631591 \
               bash -euo pipefail -c "
+                mkdir /build && tar -x -f - -C /build && cat > /dev/null
+                # Standard output carries the packages, so the rest goes to
+                # standard error.
+                exec 3>&1 1>&2
                 apt-get update -qq
                 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
                   ca-certificates curl build-essential cmake perl binutils > /dev/null
                 useradd -m -u $uid packager
-                cp -a /statac /build && chown -R $uid /build
+                chown -R $uid /build
                 runuser -u packager -- env HOME=/home/packager bash -euo pipefail -c '
                   cd /build
                   curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs |
@@ -105,8 +141,12 @@ jobs:
                   echo \"The newest glibc symbol it needs:\"
                   objdump -T target/\$target/release/statac | grep -o \"GLIBC_[0-9.]*\" | sort -uV | tail -n 1
                   sh tools/package.sh $VERSION \$target packages'
-                cp -a /build/packages /statac/"
+                tar -c -f - -C /build/packages . >&3" < ../source.tar > ../packages.tar
           fi
+          # This job's package alone, as the build could name another's.
+          package=statac-$VERSION-aarch64-unknown-linux-${{ matrix.libc }}.tar.gz
+          rm -rf packages && mkdir packages
+          tar -x -f ../packages.tar -C packages "./$package" "./$package.sha256"
       - env:
           STAGING_KEY: ${{ secrets.STATAC_STAGING_KEY }}
         run: sh tools/stage.sh packages/*
@@ -223,8 +263,11 @@ jobs:
           SCRIPT
           scp -q ../source.zip ../release.ps1 statac-windows:
           ssh statac-windows powershell -NoProfile -ExecutionPolicy Bypass -File release.ps1 "$rust" "$VERSION"
+          # This job's package alone, as the build could name another's.
+          package=statac-$VERSION-x86_64-pc-windows-msvc.zip
           rm -rf packages && mkdir packages
-          scp -q 'statac-windows:release/source/packages/*' packages/
+          scp -q "statac-windows:release/source/packages/$package" \
+            "statac-windows:release/source/packages/$package.sha256" packages/
       - env:
           STAGING_KEY: ${{ secrets.STATAC_STAGING_KEY }}
         run: sh tools/stage.sh packages/*

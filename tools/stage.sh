@@ -27,6 +27,11 @@ for file in "$@"; do
         echo "no file at $file" >&2
         exit 1
     fi
+    # A link could lead to a file that isn't a package, such as a key.
+    if [ -L "$file" ]; then
+        echo "$file is a link, not a package" >&2
+        exit 1
+    fi
     if command -v sha256sum >/dev/null 2>&1; then
         sum=$(sha256sum "$file" | cut -d ' ' -f 1)
     else
