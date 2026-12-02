@@ -33,6 +33,9 @@ pub enum Key {
     Translations(PageId),
     /// Which pages link to the page from their writing, in their order.
     Backlinks(PageId),
+    /// Which pages link to each page, as [`Key::Backlinks`] has it, and
+    /// which pages there are.
+    BacklinksOfEvery,
     /// A page's sharing card. Reading it announces the card, so it is drawn.
     Card(PageId),
     /// The members on one page of a list (counted from 1), and whether another follows.
@@ -179,6 +182,7 @@ impl Translation {
             // later reading comparable at all.
             Key::Lists | Key::ListsIn(_) | Key::Language(_) => key,
             Key::Pages | Key::Folders(_) | Key::Home(_) | Key::Spellings => key,
+            Key::BacklinksOfEvery => key,
             Key::Pictures | Key::Files | Key::Fetched(_) | Key::Today => key,
         })
     }
@@ -189,7 +193,9 @@ impl Translation {
 /// An output that reads fields of page after page, as a loop over every
 /// page does, would hold a read for each on a site of any size, and every
 /// output built so would. Past [`MANY`] of them it holds one read for each
-/// name instead, of that field on every page, which covers the rest.
+/// name instead, of that field on every page, which covers the rest. Past
+/// [`MANY`] reads of pages' backlinks, likewise, it holds one of every
+/// page's.
 #[derive(Default, Clone, Debug)]
 pub struct Reads {
     keys: Vec<Key>,
@@ -198,13 +204,19 @@ pub struct Reads {
     /// The names it holds a read of on every page for, having held
     /// [`MANY`] reads of fields.
     every: Vec<NameId>,
+    /// How many reads of a page's backlinks it holds.
+    backlinks: usize,
+    /// Whether it holds a read of every page's backlinks, having held
+    /// [`MANY`] reads of a page's.
+    every_backlinks: bool,
     /// Whether it holds a read of which pages there are, which a loop
     /// over every page reads at each.
     pages: bool,
 }
 
-/// How many reads of a page's field an output holds one by one.
-pub(crate) const MANY: usize = 1024;
+/// How many reads of a page's field, and of a page's backlinks, an output
+/// holds one by one.
+pub const MANY: usize = 1024;
 
 impl Reads {
     /// The reads `keys`, in that order.
@@ -238,6 +250,16 @@ impl Reads {
                 return;
             }
             self.fields += 1;
+        }
+        if let Key::Backlinks(_) = key {
+            if self.backlinks >= MANY {
+                if !self.every_backlinks {
+                    self.every_backlinks = true;
+                    self.keys.push(Key::BacklinksOfEvery);
+                }
+                return;
+            }
+            self.backlinks += 1;
         }
         self.keys.push(key);
     }
@@ -459,6 +481,24 @@ mod tests {
             ]
         );
         assert_eq!(held.len(), 2 + MANY);
+        // Carried to a later reading, they are held the same.
+        assert_eq!(Reads::of(reads.keys().to_vec()).keys(), reads.keys());
+    }
+
+    #[test]
+    fn many_reads_of_backlinks_are_held_as_one() {
+        let mut reads = Reads::default();
+        for i in 0..MANY {
+            reads.read(Key::Backlinks(page(i)));
+        }
+        assert_eq!(reads.keys().len(), MANY);
+        for i in 0..MANY {
+            reads.read(Key::Backlinks(page(MANY + i)));
+            reads.read(Key::Body(page(i)));
+        }
+        let held = &reads.keys()[MANY..];
+        assert_eq!(held[..2], [Key::BacklinksOfEvery, Key::Body(page(0))]);
+        assert_eq!(held.len(), 1 + MANY);
         // Carried to a later reading, they are held the same.
         assert_eq!(Reads::of(reads.keys().to_vec()).keys(), reads.keys());
     }

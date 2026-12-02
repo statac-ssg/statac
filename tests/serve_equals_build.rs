@@ -428,6 +428,7 @@ kinds![
     Neighbours,
     Translations,
     Backlinks,
+    BacklinksOfEvery,
     Card,
     ListPage,
     ListHead,
@@ -540,6 +541,7 @@ const CENSUS: &[fn()] = &[
     pages_chosen_from_every_page_by_a_field_follow_the_field,
     posts_and_their_tags_listed,
     backlinks_follow_links_added_removed_and_their_pages_moved,
+    every_pages_backlinks_follow_links_added_removed_and_their_pages_moved,
 ];
 
 /// A kind of key no edit reaches is one a read serve misses could hide in.
@@ -700,6 +702,53 @@ fn backlinks_follow_links_added_removed_and_their_pages_moved() {
     );
     // A link's words and the writing round it are no page's backlinks.
     assert_eq!((built[2].0, built[3].0), (4, 4), "{built:?}");
+}
+
+#[test]
+fn every_pages_backlinks_follow_links_added_removed_and_their_pages_moved() {
+    let Some(_counted) =
+        counted(every_pages_backlinks_follow_links_added_removed_and_their_pages_moved)
+    else {
+        return;
+    };
+    // More pages than an output holds reads of backlinks one by one, so
+    // the home page, which reads every page's, holds one read of them all.
+    let site = Site::empty("backlinks-of-every");
+    site.write("statac.yaml", "title: Site\nurl: https://example.org\n");
+    site.write(
+        "templates/home.html",
+        "{% for other in site.pages %}{{ other.url }}:{% for linking in other.backlinks %} \
+         {{ linking.url }}{% endfor %}\n{% endfor %}",
+    );
+    site.write("content/index.md", HOME_PAGE);
+    let pages = statac::reads::MANY + 10;
+    for n in 0..pages {
+        site.write(&format!("content/page-{n}.md"), &format!("Page {n}.\n"));
+    }
+    let every = (0..pages).map(|n| format!("[{n}](/page-{n}/)"));
+    let every = every.collect::<Vec<_>>().join(" ");
+    let built = through(
+        &site,
+        &[
+            // Of the pages in the order of their addresses, the last.
+            ("a link to the page read last", &|site| {
+                site.write("content/page-1.md", "Page 1, [999](/page-999/).\n")
+            }),
+            ("a page linking to every page", &|site| {
+                site.write("content/page-0.md", &format!("Page 0.\n\n{every}\n"))
+            }),
+            ("a linked page moved", &|site| {
+                site.remove(&format!("content/page-{}.md", pages - 1));
+                site.write("content/page-last.md", "Page last.\n");
+            }),
+            ("the links removed", &|site| {
+                site.write("content/page-0.md", "Page 0.\n")
+            }),
+        ],
+    );
+    // The page linking and the home page, which reads the page linked to
+    // only as one of every page.
+    assert_eq!(built[1].0, 2, "{built:?}");
 }
 
 #[test]

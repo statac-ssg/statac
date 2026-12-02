@@ -332,6 +332,7 @@ pub(super) struct Prints {
     every_list: OnceLock<u64>,
     every_front: OnceLock<u64>,
     every_page: OnceLock<u64>,
+    backlinks_of_every: OnceLock<u64>,
     spellings: OnceLock<u64>,
     /// Each language's folders and home, by the language.
     folders: Slots,
@@ -388,6 +389,7 @@ impl Prints {
             every_list: OnceLock::new(),
             every_front: OnceLock::new(),
             every_page: OnceLock::new(),
+            backlinks_of_every: OnceLock::new(),
             spellings: OnceLock::new(),
             folders: slots(languages),
             homes: slots(languages),
@@ -673,6 +675,7 @@ impl Taken<'_> {
                     .with(self.named(renderer.backlinks(page)))
                     .done()
             }),
+            Key::BacklinksOfEvery => self.backlinks_of_every(),
             Key::ListPage(list, number) => {
                 let stretches = prints.stretches[list.index()].get_or_init(|| {
                     let held = site.lists.get(list);
@@ -995,6 +998,18 @@ impl Taken<'_> {
                     let named = (&reading.lists[id.index()], &reading.pages[page.index()]);
                     print = print.with(named).shown(&list.later);
                 }
+            }
+            print.done()
+        })
+    }
+
+    /// Which pages link to each page, in the order of the pages, and which
+    /// pages there are.
+    fn backlinks_of_every(&self) -> u64 {
+        *self.prints.backlinks_of_every.get_or_init(|| {
+            let mut print = Print::default().with(self.every_page());
+            for (id, _) in self.reading.renderer.site().pages.iter() {
+                print = print.with(self.of(Key::Backlinks(id)));
             }
             print.done()
         })
