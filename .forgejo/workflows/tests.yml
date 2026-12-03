@@ -100,6 +100,12 @@ jobs:
                   cargo test --release --locked --no-fail-fast --target aarch64-unknown-linux-gnu'" < ../source.tar
           fi
 
+  # Each build runs in a container of its own, started through the runner's
+  # Podman socket, and whatever it leaves running ends with it. The source
+  # goes in as a tar, and the container gets no folder, socket or setting of
+  # this job's: the runner takes later steps' environment and PATH from files
+  # in this job's container that any user may write, so nothing the build runs
+  # may run here.
   linux-x86_64:
     name: x86_64-unknown-linux-${{ matrix.libc }}
     # Steps run as root in Ubuntu 22.04, with the runner's Podman socket at
@@ -110,43 +116,53 @@ jobs:
       fail-fast: false
       matrix:
         libc: [gnu, musl]
-    env:
-      FETCH_TOKEN: ${{ github.token }}
     steps:
       # The image has no Node.js for a JavaScript action, so git fetches
       # the source.
-      - run: |
+      - env:
+          FETCH_TOKEN: ${{ github.token }}
+        run: |
           set -euo pipefail
-          tools="git ca-certificates curl"
-          if [ "${{ matrix.libc }}" = musl ]; then tools="$tools docker.io"
-          else tools="$tools build-essential cmake nasm perl"; fi
           apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $tools > /dev/null
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            git ca-certificates docker.io > /dev/null
           git init -q .
           auth=$(printf 'x:%s' "$FETCH_TOKEN" | base64 -w0)
           git -c http.extraHeader="Authorization: Basic $auth" fetch -q --depth 1 \
             "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
-          # Root may read anything, and the tests of a file Statac may not
-          # read need a user who may not.
-          useradd -m -u 1000 tester
-          chown -R 1000:1000 "$PWD"
       - run: |
           set -euo pipefail
           rust=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml | sed -n 1p)
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | sed -n 1p)
+          git archive --format=tar -o ../source.tar HEAD
           if [ "${{ matrix.libc }}" = musl ]; then
-            # Alpine 3.24.2, as the release uses. --volumes-from gives it
-            # this job's files, which a --volume of $PWD would not.
-            docker run --rm --volumes-from "$(hostname)" --workdir "$PWD" \
+            # Alpine 3.24.2, as the release uses.
+            docker run --rm -i \
               alpine@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6 \
-              sh tools/build-static.sh "$version" "$rust" x86_64-unknown-linux-musl 1000 packages
+              sh -euc "mkdir /build && tar -x -f - -C /build && cat > /dev/null &&
+                test ! -e /var/run/docker.sock && chown -R 1000 /build && cd /build &&
+                sh tools/build-static.sh '$version' '$rust' x86_64-unknown-linux-musl 1000 packages" < ../source.tar
           else
-            runuser -u tester -- env HOME=/home/tester bash -euo pipefail -c "
-              curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs |
-                sh -s -- -y -q --profile minimal --default-toolchain $rust
-              . \$HOME/.cargo/env
-              cargo test --release --locked --no-fail-fast --target x86_64-unknown-linux-gnu"
+            # Ubuntu 22.04, the image this job runs in.
+            docker run --rm -i \
+              ubuntu@sha256:98510ac07bb4545e389be502a8918b385c018bfe4ceeb5ac7e0375c782268b04 \
+              bash -euo pipefail -c "
+                mkdir /build && tar -x -f - -C /build && cat > /dev/null
+                test ! -e /var/run/docker.sock
+                apt-get update -qq
+                DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+                  ca-certificates curl build-essential cmake nasm perl > /dev/null
+                # Root may read anything, and the tests of a file Statac may
+                # not read need a user who may not.
+                useradd -m -u 1000 tester
+                chown -R 1000 /build
+                runuser -u tester -- bash -euo pipefail -c '
+                  cd /build
+                  curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs |
+                    sh -s -- -y -q --profile minimal --default-toolchain $rust
+                  . \$HOME/.cargo/env
+                  cargo test --release --locked --no-fail-fast --target x86_64-unknown-linux-gnu'" < ../source.tar
           fi
 
   # The Mac's runner drives a Windows machine over SSH, which the runner's
